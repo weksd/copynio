@@ -1,0 +1,135 @@
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+public class Main {
+    private static final int BUFFER_SIZE = 8192; // Размер буфера для чтения/записи (8 КБ)
+    private static final int NUM_THREADS = 4;    // Количество потоков для параллельного копирования
+    public static void main(String[] args) throws IOException, InterruptedException {
+        Path sourceFile = Paths.get("source_lab6.txt");
+        if (!Files.exists(sourceFile)) {
+            Files.write(sourceFile, ("Это пример текста для копирования в рамках лабораторной работы №6.\n").repeat(100000).getBytes());
+            System.out.println("Создан исходный файл: " + sourceFile.toAbsolutePath());
+        }
+        Path destinationSync = Paths.get("destination_sync_nio.txt");
+        Path destinationAsyncSequential = Paths.get("destination_async_sequential_nio.txt");
+        Path destinationAsyncParallel = Paths.get("destination_async_parallel_nio.txt");
+        Files.deleteIfExists(destinationSync);
+        long startTimeSync = System.nanoTime();
+        syncCopyNIO(sourceFile, destinationSync);
+        long endTimeSync = System.nanoTime();
+        long durationSync = (endTimeSync - startTimeSync) / 1_000_000;
+        System.out.println("1. Синхронное копирование (FileChannel.transferTo): " + durationSync + " мс");
+        Files.deleteIfExists(destinationAsyncSequential);
+        long startTimeAsyncSequential = System.nanoTime();
+        asyncCopyNIO(sourceFile, destinationAsyncSequential);
+        long endTimeAsyncSequential = System.nanoTime();
+        long durationAsyncSequential = (endTimeAsyncSequential - startTimeAsyncSequential) / 1_000_000;
+        System.out.println("2. Асинхронное (последовательное) копирование (AsynchronousFileChannel): " + durationAsyncSequential + " мс");
+        Files.deleteIfExists(destinationAsyncParallel);
+        long startTimeAsyncParallel = System.nanoTime();
+        asyncCopyParallelNIO(sourceFile, destinationAsyncParallel);
+        long endTimeAsyncParallel = System.nanoTime();
+        long durationAsyncParallel = (endTimeAsyncParallel - startTimeAsyncParallel) / 1_000_000;
+        System.out.println("3. Асинхронное (параллельное) копирование (AsynchronousFileChannel + ExecutorService): " + durationAsyncParallel + " мс");
+    }
+    public static void syncCopyNIO(Path source, Path destination) throws IOException {
+        try (FileChannel sourceChannel = FileChannel.open(source, StandardOpenOption.READ);
+             FileChannel destinationChannel = FileChannel.open(destination, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            sourceChannel.transferTo(0, sourceChannel.size(), destinationChannel);
+        } catch (Exception e) {
+            System.err.println("Ошибка при синхронном копировании: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+    public static void asyncCopyNIO(Path source, Path destination) throws IOException, InterruptedException {
+        try (AsynchronousFileChannel sourceChannel = AsynchronousFileChannel.open(source, StandardOpenOption.READ);
+             AsynchronousFileChannel destinationChannel = AsynchronousFileChannel.open(destination, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
+            long position = 0;
+            while (true) {
+                Future<Integer> readResult = sourceChannel.read(buffer, position);
+                int bytesRead = readResult.get();
+                if (bytesRead == -1) {
+                    break;
+                }
+                buffer.flip();
+                Future<Integer> writeResult = destinationChannel.write(buffer, position);
+                writeResult.get();
+                buffer.clear();
+            }
+        } catch (Exception e) {
+            System.err.println("Ошибка при асинхронном (последовательном) копировании: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+    public static void asyncCopyParallelNIO(Path source, Path destination) throws IOException, InterruptedException {
+        try (AsynchronousFileChannel sourceChannel = AsynchronousFileChannel.open(source, StandardOpenOption.READ);
+             AsynchronousFileChannel destinationChannel = AsynchronousFileChannel.open(destination, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            long fileSize = sourceChannel.size();
+            long chunkSize = fileSize / NUM_THREADS;
+            ExecutorService executor = Executors.newFixedThreadPool(NUM_THREADS);
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < NUM_THREADS; i++) {
+                long start = i * chunkSize;
+                long end = (i == NUM_THREADS - 1) ? fileSize : (i + 1) * chunkSize;
+                CallableCopyTask task = new CallableCopyTask(sourceChannel, destinationChannel, start, end);
+                Future<?> future = executor.submit(task);
+                futures.add(future);
+            }
+            executor.shutdown();
+            executor.awaitTermination(1, TimeUnit.HOURS);
+            System.out.println("Все чанки параллельного копирования завершены.");
+
+        } catch (Exception e) {
+            System.err.println("Ошибка при асинхронном (параллельном) копировании: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+    static class CallableCopyTask implements Callable<Long> {
+        private final AsynchronousFileChannel sourceChannel;
+        private final AsynchronousFileChannel destinationChannel;
+        private final long startPosition;
+        private final long endPosition;
+        public CallableCopyTask(AsynchronousFileChannel sourceChannel, AsynchronousFileChannel destinationChannel,
+                                long startPosition, long endPosition) {
+            this.sourceChannel = sourceChannel;
+            this.destinationChannel = destinationChannel;
+            this.startPosition = startPosition;
+            this.endPosition = endPosition;
+        }
+        @Override
+        public Long call() throws Exception {
+            long currentPosition = startPosition;
+            long bytesCopied = 0;
+            ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
+            while (currentPosition < endPosition) {
+                buffer.clear();
+                long bytesToReadThisIteration = Math.min((long) BUFFER_SIZE, endPosition - currentPosition);
+                buffer.limit((int) bytesToReadThisIteration);
+                Future<Integer> readResult = sourceChannel.read(buffer, currentPosition);
+                int bytesRead = readResult.get();
+                if (bytesRead == -1) {
+                    break;
+                }
+                buffer.flip();
+                Future<Integer> writeResult = destinationChannel.write(buffer, currentPosition);
+                writeResult.get();
+                currentPosition += bytesRead;
+                bytesCopied += bytesRead;
+            }
+            return bytesCopied;
+        }
+    }
+}
